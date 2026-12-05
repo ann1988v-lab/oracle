@@ -1,4 +1,4 @@
-import os, asyncio
+import os, asyncio, math, logging
 from pathlib import Path
 from datetime import datetime
 from html import escape
@@ -9,23 +9,25 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ButtonStyle
 from aiogram.filters import CommandStart
+from aiogram import BaseMiddleware
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    FSInputFile, LabeledPrice, PreCheckoutQuery, SuccessfulPayment, Document
+    FSInputFile
 )
 from database import Database
 from locales import t
+from rollypay import RollyPay, RollyPayError
 
 load_dotenv()
 TOKEN=os.getenv('BOT_TOKEN','')
 if not TOKEN: raise RuntimeError('BOT_TOKEN is not set in .env')
 
-ADMIN_IDS={int(x.strip()) for x in os.getenv('ADMIN_IDS','8361114775,7628243006,8535032499,8666113991').split(',') if x.strip().isdigit()}
+ADMIN_IDS={int(x.strip()) for x in os.getenv('ADMIN_IDS','8750696666').split(',') if x.strip().isdigit()}
 SUPPORT_URL=os.getenv('SUPPORT_URL','https://t.me/beIosheeev_kyc')
-PAYMENT_PROVIDER_TOKEN=os.getenv('PAYMENT_PROVIDER_TOKEN','')
+rp=RollyPay()
 ADMIN_PAGE_SIZE=8
 
-TOPUP_PACKAGES={300:300,500:500,1000:1000,2000:2000,5000:5000} # RUB -> kopecks
+TOPUP_PACKAGES=(300,500,1000,2000,5000)
 
 db=Database()
 bot=Bot(TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -42,6 +44,49 @@ class AddCategory(StatesGroup):
     name=State(); description=State()
 class AdminBalance(StatesGroup):
     amount=State()
+class AdminSearch(StatesGroup):
+    query=State()
+class EditCategory(StatesGroup):
+    value=State()
+
+
+class AuditMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = event.from_user
+        message = event.message if isinstance(event, CallbackQuery) else event
+        if not user or not message or message.chat.type != 'private':
+            if isinstance(event, CallbackQuery):
+                await event.answer('Откройте бота в личных сообщениях', show_alert=True)
+            return
+        data['is_new_user'] = db.get_user(user.id) is None
+        db.upsert_user(user.id, user.username, user.first_name, user.last_name)
+        state = data.get('state')
+        current = await state.get_state() if state else None
+        admin_state = current and current.split(':')[0] in {'AddProduct','EditProduct','AddCategory','AdminBalance','AdminSearch','EditCategory'}
+        admin_callback = isinstance(event, CallbackQuery) and (event.data or '').startswith(('adm:', 'edit:', 'editcat:', 'editdtype:', 'addcat:', 'adddelivery:'))
+        if (admin_state or admin_callback) and not is_admin(user.id):
+            if state:
+                await state.clear()
+            if isinstance(event, CallbackQuery):
+                await event.answer('Нет доступа', show_alert=True)
+            return
+        if isinstance(event, CallbackQuery):
+            db.add_action(user.id, 'button', (event.data or '')[:128])
+        elif isinstance(event, Message):
+            text = '[ввод администратора]' if admin_state else (event.text or event.caption or '')[:1000]
+            db.add_message(user.id, event.message_id, 'incoming', str(event.content_type), text)
+            db.add_action(user.id, 'message', str(event.content_type) if admin_state else text[:180])
+        return await handler(event, data)
+
+
+router.message.outer_middleware(AuditMiddleware())
+router.callback_query.outer_middleware(AuditMiddleware())
+
+
+@router.message(F.text == '/cancel')
+async def cancel(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer('Действие отменено.', reply_markup=main_kb(m.from_user.id))
 
 async def send_asset(message,image,text,reply_markup=None):
     if image.exists(): await message.answer_photo(FSInputFile(str(image)),caption=text,reply_markup=reply_markup)
@@ -71,14 +116,17 @@ def admin_kb():
       [InlineKeyboardButton(text='📁 Категории',callback_data='adm:categories'),InlineKeyboardButton(text='➕ Категория',callback_data='adm:addcategory')],
       [InlineKeyboardButton(text='👥 Пользователи',callback_data='adm:users:0')],
       [InlineKeyboardButton(text='📊 Статистика',callback_data='adm:stats')],
+      [InlineKeyboardButton(text='🕒 Все действия',callback_data='adm:log:actions:0'),InlineKeyboardButton(text='🧾 Покупки',callback_data='adm:log:purchases:0')],
+      [InlineKeyboardButton(text='💳 Платежи RollyPay',callback_data='adm:log:payments:0')],
+      [InlineKeyboardButton(text='🔎 Найти пользователя',callback_data='adm:search')],
       [InlineKeyboardButton(text='🏠 Магазин',callback_data='home')]
     ])
 
 @router.message(CommandStart())
-async def start(m:Message):
-    old=db.get_user(m.from_user.id); db.upsert_user(m.from_user.id,m.from_user.username,m.from_user.first_name,m.from_user.last_name)
-    db.add_message(m.from_user.id,m.message_id,'incoming','text','/start')
-    db.add_action(m.from_user.id,'start','Повторный запуск' if old else 'Новый пользователь')
+async def start(m:Message,state:FSMContext,is_new_user:bool=False):
+    await state.clear()
+    # All incoming interactions are captured by AuditMiddleware.
+    db.add_action(m.from_user.id,'start','Новый пользователь' if is_new_user else 'Повторный запуск')
     await send_asset(m,MAIN_IMAGE,t('ru','welcome'),main_kb(m.from_user.id))
 
 @router.callback_query(F.data=='home')
@@ -163,40 +211,86 @@ async def balance(c:CallbackQuery):
     u=db.get_user(c.from_user.id); bal=fmt_money(u['balance'] if u else 0)
     rows=[[InlineKeyboardButton(text=f'💳 {amount} ₽',callback_data=f'topup:{amount}',style=ButtonStyle.SUCCESS)] for amount in TOPUP_PACKAGES]
     rows += [[InlineKeyboardButton(text='◀️ Профиль',callback_data='profile')],[InlineKeyboardButton(text='🏠 Главное меню',callback_data='home')]]
-    text=f'💰 <b>БАЛАНС</b>\n\nСейчас: <b>{bal}</b>\n\nВыбери сумму пополнения. Оплата проходит через Telegram-платёж в рублях.'
+    text=f'💰 <b>БАЛАНС</b>\n\nСейчас: <b>{bal}</b>\n\nВыбери сумму пополнения. Оплата проходит на защищённой странице RollyPay. После подтверждения баланс пополнится автоматически.'
     try: await c.message.delete()
     except: pass
     await send_asset(c.message,BALANCE_IMAGE,text,InlineKeyboardMarkup(inline_keyboard=rows)); await c.answer()
 
+async def notify_payment(order):
+    try:
+        uid = order['telegram_id']
+        if order['is_test']:
+            text = '🧪 Тестовый платёж: ' + order['status'] + '. Настоящий баланс не изменён.'
+        elif order['balance_delta'] > 0:
+            user = db.get_user(uid)
+            text = f'✅ Баланс пополнен на {fmt_money(order["balance_delta"])}.\nНа балансе: {fmt_money(user["balance"])}'
+        elif order['status'] in {'refunded', 'chargeback'}:
+            text = '↩️ Платёж возвращён или отозван банком. Пополнение отменено; подробности в поддержке.'
+        elif order['status'] in {'expired', 'canceled'}:
+            text = 'Счёт отменён или срок оплаты истёк. Можно создать новое пополнение.'
+        else:
+            return
+        await bot.send_message(uid, text, reply_markup=main_kb(uid))
+        if order['status'] in {'refunded', 'chargeback'} and not order['is_test']:
+            for admin in ADMIN_IDS:
+                await bot.send_message(admin, f'⚠️ {order["status"]}: заказ {order["order_id"]}, пользователь {uid}. Проверьте баланс и историю покупок.')
+    except Exception:
+        logging.getLogger(__name__).exception('Payment notification failed; accounting is already saved')
+
+
+async def refresh_order(order):
+    snapshot = await rp.get(order['payment_id'])
+    if snapshot.get('order_id') != order['order_id'] or snapshot.get('payment_id') != order['payment_id']:
+        raise ValueError('Payment identity mismatch')
+    result = db.apply_payment(snapshot)
+    if result['changed']:
+        await notify_payment(result)
+    return result
+
+
 @router.callback_query(F.data.startswith('topup:'))
-async def topup(c:CallbackQuery):
-    amount=int(c.data.split(':')[1])
-    if amount not in TOPUP_PACKAGES:return await c.answer('Сумма недоступна',show_alert=True)
-    if not PAYMENT_PROVIDER_TOKEN:
-        await c.answer('Не задан PAYMENT_PROVIDER_TOKEN. Добавь токен платёжного провайдера в переменные окружения.',show_alert=True); return
-    payload=f'topup:{amount}'
-    await c.message.answer_invoice(title=f'Пополнение на {amount} ₽',description=f'Пополнение баланса ORAKUL STORE на {amount} рублей.',payload=payload,provider_token=PAYMENT_PROVIDER_TOKEN,currency='RUB',prices=[LabeledPrice(label=f'{amount} ₽',amount=amount*100)])
-    await c.answer()
+async def topup(c: CallbackQuery):
+    amount = int(c.data.split(':')[1])
+    if amount not in TOPUP_PACKAGES:
+        return await c.answer('Сумма недоступна', show_alert=True)
+    if not rp.configured:
+        return await c.answer('Оплата пока не настроена. Обратитесь в поддержку.', show_alert=True)
+    await c.answer('Создаём счёт…')
+    try:
+        order = db.reusable_order(c.from_user.id, amount * 100, rp.test)
+        if not order['payment_id']:
+            payment = await rp.create(order)
+            db.attach_payment(order['order_id'], payment)
+            order = db.get_order(order['order_id'])
+        else:
+            result = await refresh_order(order)
+            if result['status'] not in {'created', 'processing'}:
+                return await c.message.answer('Предыдущий счёт завершён: ' + result['status'] + '. Для нового счёта нажмите сумму ещё раз.')
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text='💳 Оплатить в RollyPay', url=order['pay_url'])],
+            [InlineKeyboardButton(text='🔄 Проверить оплату', callback_data='paycheck:' + order['order_id'])],
+            [InlineKeyboardButton(text='◀️ Баланс', callback_data='balance')],
+        ])
+        label = '🧪 ТЕСТОВЫЙ СЧЁТ — баланс не зачисляется.\n' if order['is_test'] else ''
+        await c.message.answer(label + f'Пополнение на {amount} ₽.\nОткройте платёжную страницу. После подтверждения оплаты баланс пополнится автоматически.', reply_markup=kb)
+    except (RollyPayError, ValueError):
+        logging.getLogger(__name__).warning('Payment creation/check failed for user %s', c.from_user.id)
+        await c.message.answer('Не удалось получить счёт. Повторите нажатие позже: незавершённый запрос будет повторён с прежним номером заказа.')
 
-@router.pre_checkout_query()
-async def pre_checkout(q:PreCheckoutQuery):
-    try: amount=int(q.invoice_payload.split(':')[1])
-    except: return await q.answer(ok=False,error_message='Некорректный счёт.')
-    if amount not in TOPUP_PACKAGES or q.currency!='RUB' or q.total_amount!=amount*100:
-        return await q.answer(ok=False,error_message='Счёт устарел. Открой пополнение заново.')
-    await q.answer(ok=True)
 
-@router.message(F.successful_payment)
-async def payment(m:Message):
-    p=m.successful_payment
-    try: amount=int(p.invoice_payload.split(':')[1])
-    except: return await m.answer('⚠️ Не удалось определить платёж. Напиши в поддержку.')
-    if amount not in TOPUP_PACKAGES or p.currency!='RUB' or p.total_amount!=amount*100:
-        return await m.answer('⚠️ Платёж не прошёл проверку.')
-    if not db.record_payment(m.from_user.id,p.telegram_payment_charge_id,p.invoice_payload,amount,p.currency):
-        return await m.answer('Этот платёж уже был зачислен.')
-    newbal=db.change_balance(m.from_user.id,amount); db.add_action(m.from_user.id,'balance_topup',f'+{amount} RUB')
-    await m.answer(f'✅ <b>Баланс пополнен!</b>\n\nНачислено: <b>+{amount} ₽</b>\nТеперь на балансе: <b>{fmt_money(newbal)}</b>',reply_markup=main_kb(m.from_user.id))
+@router.callback_query(F.data.startswith('paycheck:'))
+async def check_payment(c: CallbackQuery):
+    order = db.get_order(c.data.split(':', 1)[1])
+    if not order or order['telegram_id'] != c.from_user.id:
+        return await c.answer('Счёт не найден', show_alert=True)
+    await c.answer('Проверяем…')
+    try:
+        result = await refresh_order(order)
+        labels = {'created': 'Ожидает оплаты', 'processing': 'Обрабатывается', 'paid': 'Оплачен', 'expired': 'Истёк', 'canceled': 'Отменён', 'refunded': 'Возвращён', 'chargeback': 'Отозван банком'}
+        await c.message.answer('Статус: ' + labels.get(result['status'], result['status']) + (' (тестовый, без зачисления)' if result['is_test'] else ''))
+    except (RollyPayError, ValueError):
+        await c.message.answer('Проверка временно недоступна. Повторите позже.')
+
 
 @router.message(F.text=='/paysupport')
 async def paysupport(m:Message): await m.answer(f'💬 Поддержка по оплате: {SUPPORT_URL}')
@@ -207,18 +301,21 @@ async def guard(c):
     return True
 
 @router.message(F.text=='/admin')
-async def admin_command(m:Message):
-    if is_admin(m.from_user.id): await send_asset(m,ADMIN_IMAGE,admin_text(),admin_kb())
+async def admin_command(m:Message,state:FSMContext):
+    if is_admin(m.from_user.id):
+        await state.clear()
+        await m.answer(admin_text(),reply_markup=admin_kb())
 
 def admin_text():
     s=db.stats(); return (f'🛠 <b>ORAKUL ADMIN</b>\n\n👥 Пользователи: <b>{s["users"]}</b>\n🛍 Товары: <b>{s["active_products"]}</b> активных / {s["products"]} всего\n📁 Категории: <b>{s["categories"]}</b>\n🧾 Покупки: <b>{s["purchases"]}</b>\n💰 Продажи: <b>{fmt_money(s["revenue"])}</b>\n💳 Балансы пользователей: <b>{fmt_money(s["balance"])}</b>')
 
 @router.callback_query(F.data=='adm:home')
-async def adm_home(c:CallbackQuery):
+async def adm_home(c:CallbackQuery,state:FSMContext):
     if not await guard(c):return
+    await state.clear()
     try: await c.message.delete()
     except: pass
-    await send_asset(c.message,ADMIN_IMAGE,admin_text(),admin_kb()); await c.answer()
+    await c.message.answer(admin_text(),reply_markup=admin_kb()); await c.answer()
 
 @router.callback_query(F.data.startswith('adm:products:'))
 async def adm_products(c:CallbackQuery):
@@ -245,6 +342,7 @@ async def adm_product(c:CallbackQuery):
       [InlineKeyboardButton(text='📝 Описание',callback_data=f'edit:desc:{pid}'),InlineKeyboardButton(text='📁 Категория',callback_data=f'edit:cat:{pid}')],
       [InlineKeyboardButton(text='📦 Файл/ссылка',callback_data=f'edit:delivery:{pid}')],
       [InlineKeyboardButton(text='👁 Скрыть' if p['active'] else '👁 Опубликовать',callback_data=f'adm:toggleproduct:{pid}')],
+      [InlineKeyboardButton(text='🗑 Удалить товар',callback_data=f'adm:deleteask:{pid}')],
       [InlineKeyboardButton(text='⬅️ Товары',callback_data='adm:products:0')]])
     await c.message.edit_text(text,reply_markup=kb);await c.answer()
 
@@ -254,12 +352,18 @@ async def add_product_start(c:CallbackQuery,state:FSMContext):
     await state.clear();await state.set_state(AddProduct.name);await c.message.edit_text('➕ <b>Новый товар</b>\n\n1/7. Напиши название товара:');await c.answer()
 
 @router.message(AddProduct.name)
-async def add_name(m:Message,state:FSMContext): await state.update_data(name=(m.text or '').strip());await state.set_state(AddProduct.description);await m.answer('2/7. Напиши описание товара:')
+async def add_name(m:Message,state:FSMContext):
+    name=(m.text or '').strip()
+    if not name or len(name)>100:return await m.answer('Название: от 1 до 100 символов.')
+    await state.update_data(name=name);await state.set_state(AddProduct.description);await m.answer('2/7. Напиши описание товара (до 500 символов):')
 @router.message(AddProduct.description)
-async def add_desc(m:Message,state:FSMContext): await state.update_data(description=(m.text or '').strip());await state.set_state(AddProduct.price);await m.answer('3/7. Укажи цену в рублях, например <code>299</code> или <code>349.90</code>:')
+async def add_desc(m:Message,state:FSMContext):
+    value=(m.text or '').strip()
+    if not value or len(value)>500:return await m.answer('Описание: от 1 до 500 символов.')
+    await state.update_data(description=value);await state.set_state(AddProduct.price);await m.answer('3/7. Укажи цену в рублях, например <code>299</code> или <code>349.90</code>:')
 @router.message(AddProduct.price)
 async def add_price(m:Message,state:FSMContext):
-    try:price=float((m.text or '').replace(',','.')); assert price>=0
+    try:price=round(float((m.text or '').replace(',','.')),2); assert math.isfinite(price) and 0<=price<=10000000
     except: return await m.answer('Цена должна быть числом, например 299 или 349.90.')
     await state.update_data(price=price); await state.set_state(AddProduct.category)
     cats=db.categories(True);rows=[[InlineKeyboardButton(text=x['name'],callback_data=f'addcat:{x["id"]}')] for x in cats];rows.append([InlineKeyboardButton(text='➕ Создать категорию',callback_data='addcat:new')]);await m.answer('4/7. Выбери категорию:',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -273,6 +377,7 @@ async def add_choose_cat(c:CallbackQuery,state:FSMContext):
 @router.message(AddProduct.category_name)
 async def add_cat_name(m:Message,state:FSMContext):
     name=(m.text or '').strip()
+    if not name or len(name)>100:return await m.answer('Название: от 1 до 100 символов.')
     try:cid=db.add_category(name)
     except: return await m.answer('Такая категория уже существует. Введи другое название.')
     await state.update_data(category_id=cid);await state.set_state(AddProduct.delivery_type);await m.answer('5/7. Выбери способ выдачи:',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='📦 Telegram-файл',callback_data='adddelivery:file')],[InlineKeyboardButton(text='🔗 Ссылка',callback_data='adddelivery:link')]]))
@@ -308,11 +413,13 @@ async def edit_start(c:CallbackQuery,state:FSMContext):
 @router.message(EditProduct.value, F.text)
 async def edit_value(m:Message,state:FSMContext):
     data=await state.get_data();pid=data['pid'];field=data['field'];value=(m.text or '').strip()
+    if field in {'name','desc'} and (not value or len(value)>(100 if field=='name' else 500)):return await m.answer('Название: 1–100 символов; описание: 1–500 символов.')
+    if field=='delivery_file':return await m.answer('Отправьте документ через скрепку → Файл.')
     if field=='delivery_link':
         if not value.startswith(('http://','https://')): return await m.answer('Нужна ссылка http:// или https://')
         db.update_product(pid,delivery_type='link',delivery_value=value); await state.clear(); return await m.answer('✅ Ссылка товара заменена.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='◀️ К товару',callback_data=f'adm:product:{pid}')]]))
     if field=='price':
-        try:value=float(value.replace(',','.'));assert value>=0
+        try:value=round(float(value.replace(',','.')),2);assert math.isfinite(value) and 0<=value<=10000000
         except:return await m.answer('Цена должна быть числом.')
     db.update_product(pid,**{ {'name':'name','price':'price','desc':'description'}[field]:value});await state.clear();await m.answer('✅ Изменение сохранено.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='◀️ К товару',callback_data=f'adm:product:{pid}')]]))
 @router.callback_query(F.data.startswith('editcat:'))
@@ -361,7 +468,9 @@ async def add_category_start(c:CallbackQuery,state:FSMContext):
     await state.clear();await state.set_state(AddCategory.name);await c.message.edit_text('➕ Введи название новой категории:');await c.answer()
 @router.message(AddCategory.name)
 async def add_category_name(m:Message,state:FSMContext):
-    try:cid=db.add_category((m.text or '').strip())
+    name=(m.text or '').strip()
+    if not name or len(name)>100:return await m.answer('Название: от 1 до 100 символов.')
+    try:cid=db.add_category(name)
     except:return await m.answer('Такая категория уже существует.')
     await state.clear();await m.answer(f'✅ Категория #{cid} создана.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='📁 Категории',callback_data='adm:categories')]]))
 @router.callback_query(F.data.startswith('adm:cat:'))
@@ -370,7 +479,7 @@ async def adm_cat(c:CallbackQuery):
     cid=int(c.data.split(':')[2]);x=db.get_category(cid)
     if not x:return await c.answer('Не найдена',show_alert=True)
     text=f'📁 <b>{escape(x["name"])}</b>\n\n{escape(x["description"] or "—")}\n\nСтатус: {"🟢 активна" if x["active"] else "🔴 скрыта"}'
-    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='👁 Скрыть' if x['active'] else '👁 Включить',callback_data=f'adm:togglecat:{cid}')],[InlineKeyboardButton(text='⬅️ Категории',callback_data='adm:categories')]])
+    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='✏️ Название',callback_data=f'adm:editcategory:name:{cid}'),InlineKeyboardButton(text='📝 Описание',callback_data=f'adm:editcategory:description:{cid}')],[InlineKeyboardButton(text='👁 Скрыть' if x['active'] else '👁 Включить',callback_data=f'adm:togglecat:{cid}')],[InlineKeyboardButton(text='⬅️ Категории',callback_data='adm:categories')]])
     await c.message.edit_text(text,reply_markup=kb);await c.answer()
 @router.callback_query(F.data.startswith('adm:togglecat:'))
 async def toggle_cat(c:CallbackQuery):
@@ -390,7 +499,15 @@ async def adm_users(c:CallbackQuery):
     if nav:rows.append(nav)
     rows.append([InlineKeyboardButton(text='⬅️ Админка',callback_data='adm:home')]);await c.message.edit_text(f'👥 <b>ПОЛЬЗОВАТЕЛИ</b> · {len(items)}\n\nВыбери пользователя:',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows));await c.answer()
 
-def user_kb(uid):return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='ℹ️ Действия',callback_data=f'adm:userinfo:{uid}')],[InlineKeyboardButton(text='💰 Изменить баланс',callback_data=f'adm:balance:{uid}')],[InlineKeyboardButton(text='⬅️ Пользователи',callback_data='adm:users:0')]])
+def user_kb(uid):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text='ℹ️ Действия', callback_data=f'adm:ulog:actions:{uid}:0')],
+        [InlineKeyboardButton(text='🧾 Покупки', callback_data=f'adm:ulog:purchases:{uid}:0'), InlineKeyboardButton(text='💳 Платежи', callback_data=f'adm:ulog:payments:{uid}:0')],
+        [InlineKeyboardButton(text='💬 Сообщения', callback_data=f'adm:ulog:messages:{uid}:0')],
+        [InlineKeyboardButton(text='💰 Начислить / списать баланс', callback_data=f'adm:balance:{uid}')],
+        [InlineKeyboardButton(text='⬅️ Пользователи', callback_data='adm:users:0')],
+    ])
+
 @router.callback_query(F.data.startswith('adm:user:'))
 async def adm_user(c:CallbackQuery):
     if not await guard(c):return
@@ -412,21 +529,30 @@ async def adm_balance(c:CallbackQuery,state:FSMContext):
 @router.message(AdminBalance.amount)
 async def adm_balance_amount(m:Message,state:FSMContext):
     d=await state.get_data()
-    try:delta=float((m.text or '').replace(',','.'))
+    try:
+        delta=float((m.text or '').replace(',','.')); assert math.isfinite(delta) and abs(delta)<=10000000
+        delta=round(delta,2)
     except:return await m.answer('Введи число, например 500 или -100.')
     new=db.change_balance(d['uid'],delta);db.add_action(m.from_user.id,'admin_balance_change',f'Пользователь {d["uid"]}: {delta:+.2f} RUB')
+    db.add_action(d['uid'],'balance_adjustment',f'Администратор {m.from_user.id}: {delta:+.2f} RUB')
     await state.clear();await m.answer(f'✅ Баланс изменён. Новый баланс: <b>{fmt_money(new)}</b>',reply_markup=user_kb(d['uid']))
 
 @router.callback_query(F.data=='adm:stats')
 async def adm_stats(c:CallbackQuery):
     if not await guard(c):return
     s=db.stats();text=(f'📊 <b>СТАТИСТИКА</b>\n\n👥 Пользователи: <b>{s["users"]}</b>\n🛍 Товары: <b>{s["products"]}</b>\n🟢 Активных товаров: <b>{s["active_products"]}</b>\n📁 Категории: <b>{s["categories"]}</b>\n🧾 Покупки: <b>{s["purchases"]}</b>\n💰 Выручка: <b>{fmt_money(s["revenue"])}</b>\n💳 Денег на балансах: <b>{fmt_money(s["balance"])}</b>')
-    await c.message.edit_text(text,reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='⬅️ Админка',callback_data='adm:home')]]));await c.answer()
+    ps=db.payment_stats()
+    text+=f'\n\n💳 Зачислено через RollyPay (без возвращённых): {fmt_money(ps["topups"])}\n↩️ Возвраты/отзывы: {fmt_money(ps["reversed"])}\n⏳ Ожидают оплаты: {ps["pending"]}'
+    rows=[[InlineKeyboardButton(text=f'{days} сут.',callback_data=f'adm:period:{days}') for days in (1,7,30)], [InlineKeyboardButton(text='⬅️ Админка',callback_data='adm:home')]]
+    await c.message.edit_text(text,reply_markup=InlineKeyboardMarkup(inline_keyboard=rows));await c.answer()
+
+from admin_tools import register_admin_tools
+register_admin_tools(router, db, is_admin, AdminSearch, EditCategory, refresh_order)
+
 
 @router.message()
 async def any_message(m:Message):
-    if not db.get_user(m.from_user.id):db.upsert_user(m.from_user.id,m.from_user.username,m.from_user.first_name,m.from_user.last_name)
-    text=m.text or m.caption or '';db.add_message(m.from_user.id,m.message_id,'incoming',str(m.content_type),text[:4000])
+    await m.answer('Откройте /start для меню магазина. Для отмены ввода: /cancel.')
 
 async def run_bot():
-    dp=Dispatcher();dp.include_router(router);await bot.delete_webhook(drop_pending_updates=True);await dp.start_polling(bot)
+    dp=Dispatcher();dp.include_router(router);await bot.delete_webhook(drop_pending_updates=False);await dp.start_polling(bot)
