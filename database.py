@@ -97,37 +97,8 @@ class Database:
             self.seed()
 
     def seed(self):
-        samples = [
-            ('🕵️ Онлайн-квесты', 'Расследования, тайны и интерактивные дела.', 1),
-            ('🎲 НРИ', 'Материалы для настольных ролевых игр.', 2),
-            ('🎨 Творчество', 'Шаблоны, ассеты, карты и наборы для хобби.', 3),
-            ('🎮 Игры и DLC', 'Легальные цифровые ключи и игровые дополнения.', 4),
-            ('🧩 Пазлы и головоломки', 'Цифровые головоломки, загадки и мини-игры.', 5),
-        ]
-        with self.connect() as c:
-            for name, desc, order in samples:
-                c.execute('INSERT OR IGNORE INTO categories(name,description,sort_order,created_at) VALUES(?,?,?,?)',
-                          (name, desc, order, now()))
-            # Add demo cards only when catalog is empty. Delivery values are intentionally empty placeholders.
-            count = c.execute('SELECT COUNT(*) FROM products WHERE deleted=0').fetchone()[0]
-            if count == 0:
-                cats = {r['name']: r['id'] for r in c.execute('SELECT id,name FROM categories').fetchall()}
-                demos = [
-                    (cats['🕵️ Онлайн-квесты'], 'Дело №01: Последний звонок', 'Онлайн-расследование: сайт-квест с уликами, персонажами и подсказками. После покупки выдается ссылка на ваш GitHub Pages/хостинг.', 299, 'link'),
-                    (cats['🕵️ Онлайн-квесты'], 'Дело №02: Тайна квартиры 407', 'Интерактивный детектив с поиском улик и логикой расследования. Ссылка на сайт после покупки.', 349, 'link'),
-                    (cats['🕵️ Онлайн-квесты'], 'Дело №03: Исчезновение куратора', 'Короткий онлайн-квест на 30–60 минут для компании друзей.', 249, 'link'),
-                    (cats['🎲 НРИ'], 'Генератор персонажа для D&D 5e', 'Веб-генератор персонажа. Можно разместить на GitHub Pages и выдавать ссылку после покупки.', 199, 'link'),
-                    (cats['🎲 НРИ'], 'Ведьмак — Том Хаоса', 'Цифровой материал для НРИ. Загружайте только файл, права на распространение которого у вас есть.', 499, 'file'),
-                    (cats['🎲 НРИ'], '100 ваншотов для НРИ', 'Сборник идей и готовых сценариев для игровых вечеров.', 299, 'file'),
-                    (cats['🎨 Творчество'], 'Набор карт для виртуальных настолок', 'Пак из карт/ассетов для Foundry, Roll20 или другого VTT.', 249, 'file'),
-                    (cats['🎨 Творчество'], 'Генератор имён и сюжетных зацепок', 'Небольшой веб-инструмент для мастеров и авторов.', 149, 'link'),
-                    (cats['🎮 Игры и DLC'], 'Легальный игровой ключ', 'Карточка товара под официальный цифровой ключ. Ключ добавляется администратором.', 999, 'file'),
-                    (cats['🧩 Пазлы и головоломки'], 'Набор цифровых детективных загадок', 'PDF/архив с головоломками для компании или вечеринки.', 199, 'file'),
-                ]
-                for cat, name, desc, price, dtype in demos:
-                    c.execute('''INSERT INTO products(category_id,name,description,price,delivery_type,delivery_value,active,created_at,updated_at)
-                                 VALUES(?,?,?,?,?,'',0,?,?)''', (cat,name,desc,price,dtype,now(),now()))
-            c.commit()
+        from catalog import import_catalog
+        import_catalog(self)
 
     def get_user(self, uid):
         with self.connect() as c: return c.execute('SELECT * FROM users WHERE telegram_id=?',(uid,)).fetchone()
